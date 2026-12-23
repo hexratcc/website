@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<link rel="icon" href="../../favicon.ico" type="image/x-icon">
+	<link rel="stylesheet" href="../../style.css">
+	<title>Predictive store forwarding on Zen 3</title>
+</head>
+
+<body>
+	<header>
+		<a href="../../index.html">home</a>
+		<a href="../blog.html">blog</a>
+		<a href="../showcase.html">show</a>
+		<a href="../homelab.html">lab</a>
+		<a href="../favourites.html">fav</a>
+		<a href="../resources.html">res</a>
+		<a href="../ideas.html">ideas</a>
+		<a href="../tools.html">tools</a>
+	</header>
+	<div class="blog-content">
+		<h1>Predictive store forwarding on Zen 3</h1>
+		<div class="blog-date">December 23rd, 2026</div>
+		<div>
+			If you've ever looked at the assembly of a C program, you've probably seen it store a variable on the stack and
+			load it again right after. At that point the new value isn't in the cache yet. Stores go through a queue first, so
+			the CPU has to get it from there. That's called store-to-load forwarding, and it takes about 7 cycles on my CPU.
+			This post is about how Zen 3 and later AMD CPUs can avoid that wait, and what I had to change in
+			<a href="https://github.com/hexratcc/rat" target="_blank">rat</a>, my small C compiler, to benefit from it.
+		</div>
+		<div>
+			Normally the CPU looks through the queue for a store to the same address. It can't do that before it knows both
+			addresses, so the load has to wait for them. Zen 3 can guess instead, a bit like it does for branches. AMD calls
+			this
+			<a href="https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/white-papers/security-analysis-of-amd-predictive-store-forwarding.pdf"
+				target="_blank">predictive store forwarding</a>. When a load gets its value from a store, the CPU remembers
+			where in the code the two instructions are. Once it has seen the same pair a few times, four in my
+			tests,<sup><a href="#fn1" id="ref1">1</a></sup> it forwards the value right away. It still compares the addresses
+			later, and if the guess was wrong, it has to redo everything that used the value.
+		</div>
+		<!-- Simple example -->
+		<div>
+			Here's a simple example. <code>x</code> is <code>volatile</code>, so it can't stay in a register, and every
+			iteration has to load what the previous one just stored:
+		</div>
+		<pre><code class="hcj language-cpp"><span class="hcj-keyword">volatile</span> <span class="hcj-type">int</span> x = 0;
+<span class="hcj-keyword">for</span>(<span class="hcj-type">int</span> i = 0; i &lt; 300000000; ++i)
+    x = x + 1;</code></pre>
+		<div>
+			<code>gcc -O2</code> turns the body into a <code>mov</code> that loads <code>x</code>, an <code>add</code> and a
+			store. I also made a copy of that assembly with a <code>movsxd</code> for the load, which is what I used to
+			generate in rat. It reads the same four bytes, but it sign-extends them to 64 bits, so that -1 is still -1 as a
+			<code>long</code>. Here are both on <a href="../homelab.html">my PC</a>, which has a Threadripper PRO 5995WX (Zen
+			3):
+		</div>
+		<pre><code class="hcj">$ perf stat -e cycles:u,ls_stlf:u ./mov
+       301380355      cycles:u
+            6915      ls_stlf:u
+$ perf stat -e cycles:u,ls_stlf:u ./movsxd
+      2414196820      cycles:u
+       300005920      ls_stlf:u</code></pre>
+		<div>
+			That's 1 cycle per iteration with the <code>mov</code> and 8 with the <code>movsxd</code>. The 8 cycles are what
+			you'd normally get, about 7 for the forwarding and one for the <code>add</code>. <code>ls_stlf</code> counts the
+			loads that got their value that way, and in the slow loop it's one per iteration. In the fast loop there are
+			almost none, although it also loads <code>x</code> right after storing it. The one cycle there is just the
+			<code>add</code>, so the load adds no time at all. It looks like the CPU predicted it and didn't wait for the
+			address.
+		</div>
+		<!-- Late address -->
+		<div>
+			To see if it really doesn't wait for the address, I wrote a loop where the address comes late. Before every store
+			it goes through a chain of <code>add</code>s that only add zero. The CPU doesn't know that they do nothing, so it
+			has to get through all of them before it has the address:
+		</div>
+		<pre><code class="hcj">mov r8d, eax     <span class="hcj-comment">; the value that gets stored</span>
+and r8d, 0       <span class="hcj-comment">; always 0, but the CPU has to calculate it</span>
+add r8, 0        <span class="hcj-comment">; up to 18 of these</span>
+add r8, rbx      <span class="hcj-comment">; now it's the address of x</span>
+mov [r8], eax
+mov eax, [r8]
+add eax, 1       <span class="hcj-comment">; 12 of these, not counted in the plot below</span></code></pre>
+		<div>
+			Here's what the store and the load cost per iteration as the chain gets longer, with a <code>mov</code> and with a
+			<code>movsxd</code>. I also ran the <code>mov</code> with
+			<a href="https://docs.kernel.org/userspace-api/spec_ctrl.html" target="_blank">the prediction turned off</a>,
+			which Linux can do for a single process as a protection against Spectre
+			v4.<sup><a href="#fn2" id="ref2">2</a></sup>
+		</div>
+		<div class="responsive-plot-wrapper" style="min-height: 280px; margin-bottom: 12px;">
+			<div class="plot-area" style="top: 20px; bottom: 37px; left: 46px; right: 20px;">
+				<svg class="plot-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none">
+					<line class="plot-grid" x1="111.11" y1="0" x2="111.11" y2="1000" />
+					<line class="plot-grid" x1="222.22" y1="0" x2="222.22" y2="1000" />
+					<line class="plot-grid" x1="333.33" y1="0" x2="333.33" y2="1000" />
+					<line class="plot-grid" x1="444.44" y1="0" x2="444.44" y2="1000" />
+					<line class="plot-grid" x1="555.56" y1="0" x2="555.56" y2="1000" />
+					<line class="plot-grid" x1="666.67" y1="0" x2="666.67" y2="1000" />
+					<line class="plot-grid" x1="777.78" y1="0" x2="777.78" y2="1000" />
+					<line class="plot-grid" x1="888.89" y1="0" x2="888.89" y2="1000" />
+					<line class="plot-grid" x1="1000" y1="0" x2="1000" y2="1000" />
+					<line class="plot-grid" x1="0" y1="689.34" x2="1000" y2="689.34" />
+					<line class="plot-grid" x1="0" y1="378.69" x2="1000" y2="378.69" />
+					<line class="plot-grid" x1="0" y1="68.03" x2="1000" y2="68.03" />
+					<polyline class="plot-line" points="0,1000 111.11,968.93 222.22,1000 333.33,968.93 444.44,1000 555.56,968.93 666.67,984.47 777.78,968.93 888.89,984.47 1000,968.93" stroke="#e41a1c" stroke-width="2.5" />
+					<polyline class="plot-line" points="0,596.15 111.11,509.79 222.22,471.89 333.33,409.75 444.44,347.62 555.56,285.49 666.67,223.36 777.78,161.23 888.89,98.79 1000,36.66" stroke="#377eb8" stroke-width="2.5" />
+					<polyline class="plot-line" points="0,561.04 111.11,491.46 222.22,438.33 333.33,376.51 444.44,316.56 555.56,241.69 666.67,192.3 777.78,129.85 888.89,67.72 1000,0" stroke="#4daf4a" stroke-width="2.5" />
+				</svg>
+				<div class="tick-mark-x" style="left: 0%;"></div>
+				<div class="tick-text-x" style="left: 0%; transform: translateX(0);">2</div>
+				<div class="tick-mark-x" style="left: 11.11%;"></div>
+				<div class="tick-text-x" style="left: 11.11%; transform: translateX(-50%);">4</div>
+				<div class="tick-mark-x" style="left: 22.22%;"></div>
+				<div class="tick-text-x" style="left: 22.22%; transform: translateX(-50%);">6</div>
+				<div class="tick-mark-x" style="left: 33.33%;"></div>
+				<div class="tick-text-x" style="left: 33.33%; transform: translateX(-50%);">8</div>
+				<div class="tick-mark-x" style="left: 44.44%;"></div>
+				<div class="tick-text-x" style="left: 44.44%; transform: translateX(-50%);">10</div>
+				<div class="tick-mark-x" style="left: 55.56%;"></div>
+				<div class="tick-text-x" style="left: 55.56%; transform: translateX(-50%);">12</div>
+				<div class="tick-mark-x" style="left: 66.67%;"></div>
+				<div class="tick-text-x" style="left: 66.67%; transform: translateX(-50%);">14</div>
+				<div class="tick-mark-x" style="left: 77.78%;"></div>
+				<div class="tick-text-x" style="left: 77.78%; transform: translateX(-50%);">16</div>
+				<div class="tick-mark-x" style="left: 88.89%;"></div>
+				<div class="tick-text-x" style="left: 88.89%; transform: translateX(-50%);">18</div>
+				<div class="tick-mark-x" style="left: 100%;"></div>
+				<div class="tick-text-x" style="left: 100%; transform: translateX(-100%);">20</div>
+				<div class="tick-mark-y" style="top: 100%;"></div>
+				<div class="tick-text-y" style="top: 100%;">0</div>
+				<div class="tick-mark-y" style="top: 68.93%;"></div>
+				<div class="tick-text-y" style="top: 68.93%;">10</div>
+				<div class="tick-mark-y" style="top: 37.87%;"></div>
+				<div class="tick-text-y" style="top: 37.87%;">20</div>
+				<div class="tick-mark-y" style="top: 6.8%;"></div>
+				<div class="tick-text-y" style="top: 6.8%;">30</div>
+				<div class="plot-legend" style="top: 8px; left: 8px;">
+					<div class="legend-item">
+						<div class="legend-swatch" style="border-top: 2.5px solid #e41a1c;"></div>
+						<span>mov</span>
+					</div>
+					<div class="legend-item">
+						<div class="legend-swatch" style="border-top: 2.5px solid #377eb8;"></div>
+						<span>mov with the prediction off</span>
+					</div>
+					<div class="legend-item">
+						<div class="legend-swatch" style="border-top: 2.5px solid #4daf4a;"></div>
+						<span>movsxd</span>
+					</div>
+				</div>
+			</div>
+			<div class="plot-label" style="bottom: -2px; left: 50%; transform: translateX(-50%);">cycles until the address is
+			known</div>
+			<div class="plot-label" style="left: 7px; top: 50%; transform: translate(-50%, -50%) rotate(-90deg);">extra
+			cycles</div>
+		</div>
+		<div>
+			Normally every <code>add</code> in the chain costs another cycle. With the prediction it doesn't matter how long
+			the chain is, so the load really doesn't wait for the address.
+		</div>
+		<!-- Macro ops -->
+		<div>
+			So why does the <code>mov</code> get predicted and not the <code>movsxd</code>? It's not the sign extension. If I
+			load with a <code>mov</code> and extend with a second instruction, <code>movsxd rax, eax</code>, the first loop
+			takes 2 cycles per iteration. That's one for the extension and one for the <code>add</code>, so the load is still
+			free. And if the <code>add</code> reads <code>x</code> from memory itself, <code>add eax, [rbx]</code>, it takes
+			about 7.5 cycles although nothing gets extended. Like the slow <code>movsxd</code>, that <code>add</code> loads a
+			value and calculates something with it in one instruction. Zen 3 decodes instructions into macro ops, and here the
+			load and the calculation end up in the same one.
+		</div>
+		<div>
+			If that's the reason, the <code>movsxd</code> should be fast as soon as something makes the CPU split it. AMD's
+			<a href="https://docs.amd.com/v/u/en-US/56665" target="_blank">optimization guide</a> says that this happens when
+			there are two registers in the address, and tells compilers to avoid that. To try it out, I added <code>r12</code>
+			to the address, which is always 0 here:
+		</div>
+		<pre><code class="hcj">movsxd rax, [rbx]         <span class="hcj-comment">; 8 cycles per iteration</span>
+movsxd rax, [rbx + r12]   <span class="hcj-comment">; 2 cycles per iteration</span></code></pre>
+		<div>
+			So it looks like a load doesn't get predicted when it shares its macro op with a
+			calculation.<sup><a href="#fn3" id="ref3">3</a></sup> I couldn't find anything about that in AMD's docs though.
+		</div>
+		<!-- Loads in rat -->
+		<div>
+			To use this, a compiler should keep loads and calculations apart. In rat I used to keep every <code>int</code>
+			sign-extended in a 64-bit register, so I had to load almost every <code>int</code> with a <code>movsxd</code>. I
+			had a small benchmark that took 20 seconds with rat and 6 with gcc. When I put the <code>movsxd</code> into gcc's
+			assembly, that took 20 seconds too. So now I load with a <code>mov</code> and extend the value where something
+			needs it,<sup><a href="#fn4" id="ref4">4</a></sup> which got the benchmark down to 6 seconds as well.
+		</div>
+		<!-- Random number generator -->
+		<div>
+			Compilers normally fold a load into the instruction that uses it, because that's one instruction less. I don't
+			have an <code>add</code> or <code>imul</code> that reads from memory in rat's backend, so I got lucky here. In
+			this simple random number generator that helps quite a bit:
+		</div>
+		<pre><code class="hcj language-cpp"><span class="hcj-keyword">struct</span> rng { <span class="hcj-type">unsigned</span> state; };
+
+<span class="hcj-type">void</span> fill(<span class="hcj-keyword">struct</span> rng* r, <span class="hcj-type">unsigned</span>* out, <span class="hcj-type">long</span> n) {
+    <span class="hcj-keyword">for</span>(<span class="hcj-type">long</span> i = 0; i &lt; n; ++i) {
+        r-&gt;state = r-&gt;state * 1103515245 + 12345;
+        out[i &amp; 1023] = r-&gt;state;
+    }
+}</code></pre>
+		<div>
+			<code>out</code> might point to <code>r-&gt;state</code>, so the compiler has to store the state and load it again
+			in every iteration. gcc and clang multiply straight from memory, with <code>imul eax, [rdi], 1103515245</code>,
+			and that takes 11.7 cycles per iteration with gcc and 10.8 with clang. I generate a <code>mov</code> and an
+			<code>imul</code> for it, and that takes 4.0, so rat is almost three times as fast here. If I split the
+			<code>imul</code> in gcc's assembly by hand, it gets to 4.0 too.
+		</div>
+		<!-- Normal programs -->
+		<div>
+			You probably won't notice any of this in a normal program though. I also split the <code>movsxd</code> loads in
+			gcc's and clang's assembly for SQLite and zlib, and on average the time changed by less than 1%. You need a loop
+			that keeps waiting for a value it has just stored, like the ones in this post.
+		</div>
+		<!-- Notes -->
+		<h3 id="notes">Notes</h3>
+		<ol>
+			<li id="fn1"><a href="https://yinqian.org/papers/hpca24.pdf" target="_blank">Liu et al.</a> reverse engineered the
+			predictor and got four as well. They also found that it only remembers 12 pairs, but I get 24 as long as the
+			core's second thread is idle, and I don't know why they didn't see that. <a href="#ref1">[back]</a></li>
+			<li id="fn2">It's really a switch for speculative store bypass, which is what Spectre v4 uses, but AMD's paper
+			says that it turns off this prediction too. <a href="#ref2">[back]</a></li>
+			<li id="fn3">The value also has to be a 32 or 64-bit integer. With a <code>char</code>, a <code>short</code> or a
+			<code>float</code> it never worked. <a href="#ref3">[back]</a></li>
+			<li id="fn4">I still use a <code>movsxd</code> for an <code>int</code> that's only used as an index, and a loop
+			that waits for that load is still slow. <a href="#ref4">[back]</a></li>
+		</ol>
+	</div>
+</body>
+
+</html>
